@@ -6,7 +6,6 @@ import { createDebouncedWriter } from './debounced-writer.js';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 const AUTH_BASE_URL = import.meta.env.VITE_AUTH_BASE_URL || API_BASE_URL;
-let accessToken = null;
 let refreshPromise = null;
 const REQUEST_TIMEOUT_MS = 10000;
 
@@ -56,13 +55,9 @@ async function authRequest(path, options = {}) {
   return response.json();
 }
 
-async function refreshAccessToken() {
+async function refreshSession() {
   if (!refreshPromise) {
     refreshPromise = authRequest('/auth/refresh', { method: 'POST' })
-      .then((auth) => {
-        accessToken = auth.access_token;
-        return auth;
-      })
       .finally(() => { refreshPromise = null; });
   }
   return refreshPromise;
@@ -186,16 +181,14 @@ function App() {
       credentials: 'include',
       headers: {
         ...(hasJsonBody ? { 'Content-Type': 'application/json' } : {}),
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         ...fetchOptions.headers,
       },
     }, timeoutMs);
     if (response.status === 401 && allowRefresh) {
       try {
-        await refreshAccessToken();
+        await refreshSession();
         return request(path, options, false);
       } catch {
-        accessToken = null;
         setCurrentUser(null);
       }
     }
@@ -520,7 +513,7 @@ function App() {
     }
     async function bootstrap() {
       const [profileResult, googleResult] = await Promise.allSettled([
-        refreshAccessToken().then(() => request('/users/me', {}, false)),
+        refreshSession().then(() => request('/users/me', {}, false)),
         authRequest('/auth/google/status'),
       ]);
       const profile = profileResult.status === 'fulfilled' ? profileResult.value : null;
@@ -649,8 +642,7 @@ function App() {
     try {
       const path = authMode === 'register' ? '/auth/register' : '/auth/login';
       const payload = authMode === 'register' ? authForm : { email: authForm.email, password: authForm.password };
-      const auth = await authRequest(path, { method: 'POST', body: JSON.stringify(payload) });
-      accessToken = auth.access_token;
+      await authRequest(path, { method: 'POST', body: JSON.stringify(payload) });
       const profile = await request('/users/me', {}, false);
       setCurrentUser(profile);
       await loadWorkspaces();
@@ -663,7 +655,6 @@ function App() {
     editorWriter.clear();
     setBusy(true);
     try { await authRequest('/auth/logout', { method: 'POST' }); } catch { /* clear locally */ }
-    accessToken = null;
     setCurrentUser(null);
     setWorkspaces([]);
     setTeams([]);
