@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 import RetrievalLab from './RetrievalLab.jsx';
+import { createDebouncedWriter } from './debounced-writer.js';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 const AUTH_BASE_URL = import.meta.env.VITE_AUTH_BASE_URL || API_BASE_URL;
@@ -146,6 +147,36 @@ function App() {
   const [labelForm, setLabelForm] = useState({ name: '', color: '#6C6FF2' });
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
+  const [editorStates, setEditorStates] = useState({});
+  const writerRef = useRef(null);
+  const issueVersions = useRef(new Map());
+  const activeEditor = useRef({});
+  if (!writerRef.current) writerRef.current = createDebouncedWriter({
+    onState: (key, state) => {
+      setEditorStates((previous) => ({ ...previous, [key]: state }));
+      if (state.startsWith('Save failed') || state.startsWith('Conflict')) setStatus(state);
+    },
+  });
+  const editorWriter = writerRef.current;
+  const issueEditorKey = selectedIssue ? `issue:${workspaceId}:${selectedIssue.key}` : '';
+  const projectEditorKey = selectedProject ? `project:${workspaceId}:${teamId}:${selectedProject.id}` : '';
+  activeEditor.current = { issue: issueEditorKey, project: projectEditorKey, workspaceId, teamId, user: currentUser?.id };
+  useEffect(() => {
+    function warnUnsaved(event) {
+      if (editorWriter.hasUnsaved()) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    }
+    window.addEventListener('beforeunload', warnUnsaved);
+    return () => window.removeEventListener('beforeunload', warnUnsaved);
+  }, [editorWriter]);
+  useEffect(() => {
+    if (!currentUser) {
+      editorWriter.clear();
+      issueVersions.current.clear();
+    }
+  }, [currentUser?.id, editorWriter]);
 
   async function request(path, options = {}, allowRefresh = true) {
     const { timeoutMs = REQUEST_TIMEOUT_MS, readResponse, ...fetchOptions } = options;
@@ -231,8 +262,7 @@ function App() {
     if (selectedProject) {
       const refreshed = nextProjects.find((project) => project.id === selectedProject.id);
       if (refreshed) {
-        setSelectedProject(refreshed);
-        setProjectDraft(projectToDraft(refreshed));
+        setSelectedProject((previous) => previous?.id === refreshed.id ? refreshed : previous);
       }
     }
   }
@@ -413,7 +443,13 @@ function App() {
         request(`/api/v1/workspaces/${selectedWorkspaceId}/issues/${key}/attachments`),
       ]);
       setSelectedIssue(issue);
-      setIssueDraft({ title: issue.title, description: issue.description || '' });
+      const editorKey = `issue:${selectedWorkspaceId}:${issue.key}`;
+      issueVersions.current.set(editorKey, Math.max(issue.version, issueVersions.current.get(editorKey) || 0));
+      const pending = editorWriter.overlay(editorKey);
+      setIssueDraft({
+        title: 'title' in pending ? pending.title : issue.title,
+        description: ('description' in pending ? pending.description : issue.description) || '',
+      });
       setIssueActivity(activity);
       setIssueCollaboration(collaboration);
       setIssuePullRequests(pullRequests);
@@ -623,6 +659,8 @@ function App() {
   }
 
   async function logout() {
+    if (editorWriter.hasUnsaved() && !window.confirm('There are unsaved edits. Sign out and discard pending changes?')) return;
+    editorWriter.clear();
     setBusy(true);
     try { await authRequest('/auth/logout', { method: 'POST' }); } catch { /* clear locally */ }
     accessToken = null;
@@ -750,7 +788,7 @@ function App() {
 
   async function openProject(project) {
     setSelectedProject(project);
-    setProjectDraft(projectToDraft(project));
+    setProjectDraft({ ...projectToDraft(project), ...editorWriter.overlay(`project:${workspaceId}:${teamId}:${project.id}`) });
     setProjectAttachments([]);
     setSection('Projects');
     try {
@@ -876,24 +914,27 @@ function App() {
     } catch (error) { setStatus(error.message); } finally { setBusy(false); }
   }
 
+  function changeProject(field, value, immediate = false) {
+    if (!selectedProject) return;
+    setProjectDraft((draft) => ({ ...draft, [field]: value }));
+    const key = projectEditorKey;
+    const user = currentUser?.id;
+    const url = `/api/v1/workspaces/${workspaceId}/teams/${teamId}/projects/${selectedProject.id}`;
+    return editorWriter.schedule(key, { [field]: value }, async (patch) => {
+      if (activeEditor.current.user !== user) throw new Error('Session changed');
+      const body = { ...patch };
+      if ('lead_user_id' in body) body.lead_user_id = body.lead_user_id ? Number(body.lead_user_id) : null;
+      if ('target_date' in body) body.target_date = body.target_date || null;
+      const updated = await request(url, { method: 'PATCH', body: JSON.stringify(body) });
+      if (activeEditor.current.project === key) setSelectedProject((previous) => previous?.id === updated.id ? updated : previous);
+      if (activeEditor.current.workspaceId === workspaceId && activeEditor.current.teamId === teamId)
+        setProjects((rows) => rows.map((row) => row.id === updated.id ? updated : row));
+    }, immediate);
+  }
+
   async function saveProject(event) {
     event.preventDefault();
-    if (!selectedProject) return;
-    setBusy(true);
-    try {
-      const updated = await request(`/api/v1/workspaces/${workspaceId}/teams/${teamId}/projects/${selectedProject.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          ...projectDraft,
-          lead_user_id: projectDraft.lead_user_id ? Number(projectDraft.lead_user_id) : null,
-          target_date: projectDraft.target_date || null,
-        }),
-      });
-      setSelectedProject(updated);
-      setProjectDraft(projectToDraft(updated));
-      setProjects((rows) => rows.map((row) => row.id === updated.id ? updated : row));
-      setStatus('Project brief saved');
-    } catch (error) { setStatus(error.message); } finally { setBusy(false); }
+    await editorWriter.flush(projectEditorKey);
   }
 
   async function addObjective(event) {
@@ -948,26 +989,41 @@ function App() {
     } catch (error) { setStatus(error.message); } finally { setBusy(false); }
   }
 
-  async function updateIssue(changes) {
+  function updateIssue(changes, immediate = true) {
     if (!selectedIssue) return;
-    setBusy(true);
-    try {
-      const updated = await request(`/api/v1/workspaces/${workspaceId}/issues/${selectedIssue.key}`, {
-        method: 'PATCH', body: JSON.stringify({ version: selectedIssue.version, ...changes }),
+    const key = issueEditorKey;
+    const user = currentUser?.id;
+    const url = `/api/v1/workspaces/${workspaceId}/issues/${selectedIssue.key}`;
+    if (!issueVersions.current.has(key)) issueVersions.current.set(key, selectedIssue.version);
+    return editorWriter.schedule(key, changes, async (patch) => {
+      if (activeEditor.current.user !== user) throw new Error('Session changed');
+      const updated = await request(url, {
+        method: 'PATCH', body: JSON.stringify({ version: issueVersions.current.get(key), ...patch }),
       });
-      setSelectedIssue(updated);
-      setIssueDraft({ title: updated.title, description: updated.description || '' });
-      await Promise.all([
-        loadPlanning(workspaceId, teamId),
-        request(`/api/v1/workspaces/${workspaceId}/issues/${updated.key}/activity`).then(setIssueActivity),
-      ]);
-      setStatus(`Updated ${updated.key}`);
-    } catch (error) { setStatus(error.message); } finally { setBusy(false); }
+      issueVersions.current.set(key, updated.version);
+      if (activeEditor.current.issue === key) {
+        setSelectedIssue((previous) => previous?.id === updated.id ? updated : previous);
+        // Text editing does not trigger the full planning dashboard fan-out.
+        if (Object.keys(patch).some((field) => !['title', 'description'].includes(field))) {
+          loadPlanning(workspaceId, teamId).catch((error) => setStatus(error.message));
+        }
+        request(`${url}/activity`).then((activity) => {
+          if (activeEditor.current.issue === key && issueVersions.current.get(key) === updated.version) setIssueActivity(activity);
+        }).catch(() => {});
+      }
+      if (activeEditor.current.workspaceId === workspaceId && activeEditor.current.teamId === teamId)
+        setIssues((rows) => rows.map((row) => row.id === updated.id ? { ...row, ...updated } : row));
+    }, immediate);
+  }
+
+  function changeIssueText(field, value) {
+    setIssueDraft((draft) => ({ ...draft, [field]: value }));
+    updateIssue({ [field]: field === 'description' ? value || null : value }, false);
   }
 
   async function saveIssueBody(event) {
     event.preventDefault();
-    await updateIssue({ title: issueDraft.title, description: issueDraft.description || null });
+    await editorWriter.flush(issueEditorKey);
   }
 
   async function addComment(event) {
@@ -1296,9 +1352,9 @@ function App() {
           <div className="issue-detail-grid">
             <div className="issue-detail-main">
               <form className="issue-copy-card" onSubmit={saveIssueBody}>
-                <input className="issue-title-input" aria-label="Issue title" value={issueDraft.title} onChange={(event) => setIssueDraft({ ...issueDraft, title: event.target.value })} required />
-                <textarea className="issue-description-input" aria-label="Issue description" placeholder="Add a clear description, context, acceptance criteria, or links…" value={issueDraft.description} onChange={(event) => setIssueDraft({ ...issueDraft, description: event.target.value })} />
-                <div className="copy-actions"><span>Created {formatDateTime(selectedIssue.created_at)}</span><button className="secondary" disabled={busy || !issueDraft.title.trim()}>Save description</button></div>
+                <input className="issue-title-input" aria-label="Issue title" value={issueDraft.title} onChange={(event) => changeIssueText('title', event.target.value)} required />
+                <textarea className="issue-description-input" aria-label="Issue description" placeholder="Add a clear description, context, acceptance criteria, or links…" value={issueDraft.description} onChange={(event) => changeIssueText('description', event.target.value)} />
+                <div className="copy-actions"><span>Created {formatDateTime(selectedIssue.created_at)} · <span role="status">{editorStates[issueEditorKey] || 'Autosave on'}</span></span><button className="secondary" disabled={busy || !issueDraft.title.trim()}>Save description</button></div>
               </form>
 
               <section className="development-card">
@@ -1432,10 +1488,10 @@ function App() {
             <div className="project-detail-main">
               <form className="project-brief-card" onSubmit={saveProject}>
                 <div className="project-kicker">Project brief</div>
-                <input className="project-title-input" value={projectDraft.name} onChange={(event) => setProjectDraft({ ...projectDraft, name: event.target.value })} required />
-                <input className="project-summary-input" placeholder="One-line summary" value={projectDraft.summary} onChange={(event) => setProjectDraft({ ...projectDraft, summary: event.target.value })} />
-                <textarea className="project-description-input" placeholder="Describe the context, scope, decisions, and links this project needs…" value={projectDraft.description} onChange={(event) => setProjectDraft({ ...projectDraft, description: event.target.value })} />
-                <div className="form-actions"><button className="secondary" disabled={busy}>Save brief</button></div>
+                <input className="project-title-input" aria-label="Project title" value={projectDraft.name} onChange={(event) => changeProject('name', event.target.value)} required />
+                <input className="project-summary-input" placeholder="One-line summary" value={projectDraft.summary} onChange={(event) => changeProject('summary', event.target.value)} />
+                <textarea className="project-description-input" placeholder="Describe the context, scope, decisions, and links this project needs…" value={projectDraft.description} onChange={(event) => changeProject('description', event.target.value)} />
+                <div className="form-actions"><span className="muted" role="status">{editorStates[projectEditorKey] || 'Autosave on'}</span><button className="secondary" disabled={busy || !projectDraft.name.trim()}>Save brief</button></div>
               </form>
               <section className="project-section-card"><div className="project-section-heading"><div><h2>Objectives & success</h2><p>Make the intended outcome and definition of success explicit.</p></div></div><div className="objective-columns"><ObjectiveList title="Objectives" items={objectives} onToggle={toggleObjective} /><ObjectiveList title="Success criteria" items={criteria} onToggle={toggleObjective} /></div><form className="inline-create-form" onSubmit={addObjective}><select value={objectiveForm.kind} onChange={(event) => setObjectiveForm({ ...objectiveForm, kind: event.target.value })}><option value="objective">Objective</option><option value="success_criterion">Success criterion</option></select><input placeholder="Add an outcome…" value={objectiveForm.body} onChange={(event) => setObjectiveForm({ ...objectiveForm, body: event.target.value })} required /><button className="secondary" disabled={busy}>Add</button></form></section>
               <AttachmentPanel
@@ -1451,10 +1507,10 @@ function App() {
               <section className="project-section-card"><div className="project-section-heading"><div><h2>Project updates</h2><p>Share concise health and delivery context with the team.</p></div></div><form className="project-update-form" onSubmit={addProjectUpdate}><textarea placeholder="What changed since the last update?" value={projectUpdateForm.body} onChange={(event) => setProjectUpdateForm({ ...projectUpdateForm, body: event.target.value })} required /><div><select value={projectUpdateForm.health} onChange={(event) => setProjectUpdateForm({ ...projectUpdateForm, health: event.target.value })}><option value="on_track">On track</option><option value="at_risk">At risk</option><option value="off_track">Off track</option></select><button className="primary" disabled={busy}>Post update</button></div></form><div className="project-update-list">{selectedProject.updates.map((update) => <article key={update.id}><div><span className={`health-dot ${update.health || ''}`} /><strong>{healthLabel(update.health)}</strong><time>{formatDateTime(update.created_at)}</time></div><p>{update.body}</p><small>{update.author_name || 'Former member'}</small></article>)}{!selectedProject.updates.length && <div className="inline-empty">No project updates yet.</div>}</div></section>
             </div>
             <aside className="project-sidebar">
-              <div className="properties-heading"><h2>Project properties</h2><span>Saved with the project brief</span></div>
-              <div className="choice-field"><span>Status</span><SegmentedControl ariaLabel="Project status" value={projectDraft.status} options={['planned', 'in_progress', 'paused', 'completed', 'canceled'].map((value) => ({ value, label: value.replaceAll('_', ' ') }))} onChange={(value) => setProjectDraft({ ...projectDraft, status: value })} /></div>
-              <ChoicePicker label="Lead" value={projectDraft.lead_user_id} options={[{ value: '', label: 'No lead' }, ...members.map((member) => ({ value: member.user_id, label: member.name }))]} onChange={(value) => setProjectDraft({ ...projectDraft, lead_user_id: value })} />
-              <label>Target date<input type="date" value={projectDraft.target_date} onChange={(event) => setProjectDraft({ ...projectDraft, target_date: event.target.value })} /></label>
+              <div className="properties-heading"><h2>Project properties</h2><span>Saved on change</span></div>
+              <div className="choice-field"><span>Status</span><SegmentedControl ariaLabel="Project status" value={projectDraft.status} options={['planned', 'in_progress', 'paused', 'completed', 'canceled'].map((value) => ({ value, label: value.replaceAll('_', ' ') }))} onChange={(value) => changeProject('status', value, true)} /></div>
+              <ChoicePicker label="Lead" value={projectDraft.lead_user_id} options={[{ value: '', label: 'No lead' }, ...members.map((member) => ({ value: member.user_id, label: member.name }))]} onChange={(value) => changeProject('lead_user_id', value, true)} />
+              <label>Target date<input type="date" value={projectDraft.target_date} onChange={(event) => changeProject('target_date', event.target.value, true)} /></label>
               <div className="project-sidebar-heading"><h3>Milestones</h3><span>{selectedProject.milestones.length}</span></div>
               <div className="milestone-list">{selectedProject.milestones.map((milestone) => <article key={milestone.id}><div><span className={`milestone-status ${milestone.status}`} /><strong>{milestone.name}</strong></div><p>{milestone.description || 'No description'}</p><small>{milestone.completed_issue_count}/{milestone.issue_count} issues · {milestone.target_date || 'No date'}</small></article>)}</div>
               <form className="milestone-form" onSubmit={addMilestone}><input placeholder="Milestone name" value={milestoneForm.name} onChange={(event) => setMilestoneForm({ ...milestoneForm, name: event.target.value })} required /><textarea placeholder="Description" value={milestoneForm.description} onChange={(event) => setMilestoneForm({ ...milestoneForm, description: event.target.value })} /><input type="date" value={milestoneForm.target_date} onChange={(event) => setMilestoneForm({ ...milestoneForm, target_date: event.target.value })} /><button className="secondary" disabled={busy}>Add milestone</button></form>

@@ -34,3 +34,13 @@ Use `pnpm test:e2e:ui` for the interactive runner. CI retains traces, screenshot
 ## Design
 
 The latest [KEY-3 UI design PDF](output/pdf/KEY-3-zhitong-ui-design.pdf) is included here, with its [generator](design/generate_ui_pdf.py). This is the 16-page version that includes GitHub pull-request linking.
+
+## Editor autosave
+
+Existing issue title/description and project name/summary/description save after 600 ms of
+typing inactivity. Save buttons flush immediately; discrete properties save on change.
+Writes are serialized per entity, and a failed write keeps its pending fields for retry.
+The application warns on browser unload with unsaved edits. Comments and new record creation
+remain explicit submissions.
+
+Run the timer/serialization tests with `npm run test:unit`.
