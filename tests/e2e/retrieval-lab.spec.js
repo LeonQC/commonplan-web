@@ -12,7 +12,7 @@ const retrieval = {
 
 
 test('Retrieval Lab labels no-model output as evidence instead of an answer', async ({ page }) => {
-  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { access_token: 'test-access-token' } }));
+  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { expires_in: 900 } }));
   await page.route('**/auth/google/status', (route) => route.fulfill({ json: { configured: false } }));
   await page.route('**/users/me', (route) => route.fulfill({ json: { id: 1, name: 'Retrieval Tester', email: 'tester@example.com' } }));
   await page.route('**/api/v1/**', async (route) => {
@@ -52,7 +52,7 @@ test('Retrieval Lab labels no-model output as evidence instead of an answer', as
 
 
 test('Retrieval Lab replays the completed R5 agent workflow', async ({ page }) => {
-  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { access_token: 'test-access-token' } }));
+  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { expires_in: 900 } }));
   await page.route('**/auth/google/status', (route) => route.fulfill({ json: { configured: false } }));
   await page.route('**/users/me', (route) => route.fulfill({ json: { id: 1, name: 'Retrieval Tester', email: 'tester@example.com' } }));
   await page.route('**/api/v1/**', async (route) => {
@@ -105,7 +105,7 @@ test('Retrieval Lab replays the completed R5 agent workflow', async ({ page }) =
 
 
 test('Retrieval Lab clears the answering state and shows provider failures', async ({ page }) => {
-  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { access_token: 'test-access-token' } }));
+  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { expires_in: 900 } }));
   await page.route('**/auth/google/status', (route) => route.fulfill({ json: { configured: false } }));
   await page.route('**/users/me', (route) => route.fulfill({ json: { id: 1, name: 'Retrieval Tester', email: 'tester@example.com' } }));
   await page.route('**/api/v1/**', async (route) => {
@@ -129,7 +129,7 @@ test('Retrieval Lab clears the answering state and shows provider failures', asy
 });
 
 test('Retrieval Lab renders actual progress before the final result', async ({ page }) => {
-  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { access_token: 'test-access-token' } }));
+  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { expires_in: 900 } }));
   await page.route('**/auth/google/status', (route) => route.fulfill({ json: { configured: false } }));
   await page.route('**/users/me', (route) => route.fulfill({ json: { id: 1, name: 'Tester' } }));
   await page.route('**/api/v1/**', (route) => {
